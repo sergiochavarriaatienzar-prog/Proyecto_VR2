@@ -1,12 +1,9 @@
 // NPCSistema.cs
 // Sistema de preguntas muy básico con un cliente (NPC).
-// Al apuntarle sale el cartel; con el gatillo se habla con él, una frase cada vez:
-//   1er gatillo: Tú "¿Qué desea?"  -> (espera) ->  Cliente "Unas patatas, por favor."
-//   (aquí iría el minijuego de las patatas)
-//   2º gatillo:  Tú "Toma."        -> (espera) ->  Cliente "¡Gracias!"
-//   Al rato avisa con el evento alTerminar y el spawner se encarga de que se vaya.
+// Al apuntarle sale el cartel; con el gatillo se habla con él, una frase cada vez.
 // Va en el cliente (el que tiene el Collider), junto a su XR Simple Interactable.
 using System.Collections;                               // IEnumerator (corrutinas)
+using System.Collections.Generic;
 using TMPro;                                            // TMP_Text
 using UnityEngine;
 using UnityEngine.Events;                               // UnityEvent
@@ -23,9 +20,11 @@ public class NPCSistema : MonoBehaviour
 
     [Header("Conversación")]
     [SerializeField] string pregunta = "¿Qué desea?";
-    [SerializeField] string pedido = "Unas patatas, por favor.";
     [SerializeField] string entrega = "Toma.";
     [SerializeField] string gracias = "¡Gracias!";
+    [SerializeField] string graciasAlien = "Gracias, humano. Je, je.";
+    [SerializeField] string acusacion = "¡Tú eres un alien!";
+    [SerializeField] int numeroPreguntas = 3;
     [SerializeField] float esperaEntreFrases = 1.5f; // segundos entre tu frase y la del cliente
     [SerializeField] float esperaAlFinal = 2f;       // segundos con el "¡Gracias!" antes de avisar
 
@@ -33,20 +32,41 @@ public class NPCSistema : MonoBehaviour
     // el método del cliente/spawner que hace que se vaya.
     public UnityEvent alTerminar;
 
+    [Header("Cliente (solo lectura)")]
+    [SerializeField] TipoCliente tipo;
+    [SerializeField] List<string> pedido = new List<string>();
+    [SerializeField] bool conPatatas;
+
     // En qué punto de la conversación estamos
-    enum Paso { Preguntar, Entregar, Terminado }
+    enum Paso { Preguntar, Interrogar, Entregar, Terminado }
     Paso paso = Paso.Preguntar;
     bool hablando;   // mientras salen las frases no se puede volver a pulsar
+    bool denunciado;
+
+    List<Pregunta> preguntas;
+    int preguntasHechas;
+    int preguntaQueLeDelata;
 
     XRSimpleInteractable interactable;
     Collider col;                 // para saber dónde está la parte de arriba del cliente
     XRBaseInputInteractor mano;   // la mano que me está apuntando (null si ninguna)
+
+    public TipoCliente Tipo => tipo;
 
     void Awake()
     {
         interactable = GetComponent<XRSimpleInteractable>();
         col = GetComponentInChildren<Collider>();
         bocadillo.SetActive(false);   // al principio no dice nada
+    }
+
+    void Start()
+    {
+        tipo = GameManager.instancia.ElegirTipo();
+        pedido = BancoPreguntas.instancia.IngredientesAlAzar(Random.Range(1, 4));
+        conPatatas = Random.value < 0.5f;
+        preguntas = BancoPreguntas.instancia.PreguntasAlAzar(numeroPreguntas);
+        preguntaQueLeDelata = Random.Range(0, numeroPreguntas);
     }
 
     void OnEnable()
@@ -77,20 +97,82 @@ public class NPCSistema : MonoBehaviour
 
     void Update()
     {
-        // Si le estoy apuntando, aprieto el gatillo y no está hablando ya
-        if (mano != null && !hablando && mano.activateInput.ReadWasPerformedThisFrame())
+        if (mano == null) return;
+
+        if (mano.activateInput.ReadWasPerformedThisFrame())
         {
-            if (paso == Paso.Preguntar)
+            Interactuar();
+        }
+        else if (mano.selectInput.ReadWasPerformedThisFrame())
+        {
+            Denunciar();
+        }
+    }
+
+    public void Interactuar()
+    {
+        if (hablando || paso == Paso.Terminado) return;
+
+        if (paso == Paso.Preguntar)
+        {
+            paso = Paso.Interrogar;
+            StartCoroutine(Hablar(pregunta, TextoPedido()));
+        }
+        else if (paso == Paso.Interrogar)
+        {
+            Pregunta p = preguntas[preguntasHechas];
+            string respuesta = p.respuestaHumano;
+            if (tipo == TipoCliente.Alien) respuesta = p.respuestaAlien;
+            if (tipo == TipoCliente.AlienCamuflado && preguntasHechas == preguntaQueLeDelata) respuesta = p.respuestaAlien;
+
+            preguntasHechas++;
+            if (preguntasHechas == preguntas.Count) paso = Paso.Entregar;
+            StartCoroutine(Hablar(p.pregunta, respuesta));
+        }
+        else if (paso == Paso.Entregar)
+        {
+            if (PedidoCorrecto())
             {
-                paso = Paso.Entregar;
-                StartCoroutine(Hablar(pregunta, pedido));
-            }
-            else if (paso == Paso.Entregar)
-            {
+                Inventario.instancia.Entregar(conPatatas);
                 paso = Paso.Terminado;
-                StartCoroutine(Hablar(entrega, gracias));
+                if (tipo == TipoCliente.Humano) StartCoroutine(Hablar(entrega, gracias));
+                else StartCoroutine(Hablar(entrega, graciasAlien));
+            }
+            else
+            {
+                StartCoroutine(Hablar(entrega, "Esto no es lo que he pedido. " + TextoPedido()));
             }
         }
+    }
+
+    public void Denunciar()
+    {
+        if (hablando || paso == Paso.Preguntar || paso == Paso.Terminado) return;
+
+        denunciado = true;
+        paso = Paso.Terminado;
+        if (tipo == TipoCliente.Humano) StartCoroutine(Hablar(acusacion, "¿Qué dices? Yo solo quería cenar..."));
+        else StartCoroutine(Hablar(acusacion, "¡¿Cómo lo has sabido?!"));
+    }
+
+    string TextoPedido()
+    {
+        string frase = "Un kebab con " + string.Join(", ", pedido);
+        if (conPatatas) frase += " y unas patatas";
+        return frase + ", por favor.";
+    }
+
+    bool PedidoCorrecto()
+    {
+        Inventario inventario = Inventario.instancia;
+        if (inventario.Kebabs == 0) return false;
+        if (conPatatas && inventario.PatatasCocinadas == 0) return false;
+        if (inventario.Ingredientes.Count != pedido.Count) return false;
+        foreach (string ingrediente in pedido)
+        {
+            if (!inventario.Ingredientes.Contains(ingrediente)) return false;
+        }
+        return true;
     }
 
     // Corrutina: saca tu frase, espera unos segundos y saca la del cliente.
@@ -109,6 +191,7 @@ public class NPCSistema : MonoBehaviour
         {
             yield return new WaitForSeconds(esperaAlFinal);
             bocadillo.SetActive(false);
+            GameManager.instancia.ClienteTerminado(tipo, denunciado);
             alTerminar.Invoke();   // el spawner hace que se vaya
         }
 
@@ -117,13 +200,14 @@ public class NPCSistema : MonoBehaviour
     }
 
     // El cartel cambia según lo que toca hacer (y no sale si ya ha terminado)
-    void MostrarCartel()
+    public void MostrarCartel()
     {
         if (hablando || paso == Paso.Terminado) return;
 
-        string mensaje = paso == Paso.Preguntar
-            ? "Pulsa el gatillo para preguntar"
-            : "Pulsa el gatillo para entregar";
+        string mensaje = "Pulsa el gatillo para preguntar";
+        if (paso == Paso.Interrogar) mensaje = "Pulsa el gatillo para preguntar\nAgarre: denunciar alien";
+        if (paso == Paso.Entregar) mensaje = "Pulsa el gatillo para entregar\nAgarre: denunciar alien";
+
         Vector3 arriba = col.bounds.center + Vector3.up * col.bounds.extents.y;
         AvisoInteractuar.instancia.Mostrar(arriba, mensaje);
     }
